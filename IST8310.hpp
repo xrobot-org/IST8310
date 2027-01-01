@@ -8,12 +8,14 @@ depends: []
 // clang-format on
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
 
 #include "gpio.hpp"
 #include "i2c.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
@@ -89,9 +91,11 @@ class IST8310
         topic_mag_(LibXR::Topic::CreateTopic<decltype(mag_data_)>(topic_name)),
         int_drdy_(std::addressof(interrupt)),
         reset_(std::addressof(rst)),
-        i2c_(std::addressof(i2c)),
-        op_i2c_read_(sem_i2c_),
-        op_i2c_write_(sem_i2c_),
+        i2c_dev_(i2c.RegisterDevice(IST8310_I2C_ADDR)),
+        i2c_mem_read_(LibXR::MakeSync(i2c_dev_.MemRead,
+                                      std::chrono::milliseconds{kI2cTimeoutMs})),
+        i2c_mem_write_(LibXR::MakeSync(i2c_dev_.MemWrite,
+                                       std::chrono::milliseconds{kI2cTimeoutMs})),
         cmd_file_(LibXR::RamFS::CreateFile("ist8310", CommandFunc, this))
   {
     ramfs.Add(cmd_file_);
@@ -154,14 +158,23 @@ class IST8310
    */
   static void ThreadFunc(IST8310* sensor)
   {
+    bool read_failed = false;
     sensor->TriggerMeasurement();
     while (true)
     {
       if (sensor->new_data_.Wait(100) == LibXR::ErrorCode::OK)
       {
-        sensor->ReadMagnetometer();
-        sensor->ParseMagData();
-        sensor->topic_mag_.Publish(sensor->mag_data_);
+        if (sensor->ReadMagnetometer())
+        {
+          read_failed = false;
+          sensor->ParseMagData();
+          sensor->topic_mag_.Publish(sensor->mag_data_);
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("IST8310: I2C read failed.\r\n");
+        }
         sensor->TriggerMeasurement();
       }
       else
@@ -185,9 +198,11 @@ class IST8310
    * @brief 读取 6 字节原始磁场数据到内部缓冲区。
    *        Read the 6 raw magnetic-field bytes into the internal buffer.
    */
-  void ReadMagnetometer()
+  bool ReadMagnetometer()
   {
-    i2c_->MemRead(IST8310_I2C_ADDR, IST8310_REG_DATAXL, read_buffer_, op_i2c_read_);
+    return i2c_mem_read_(IST8310_REG_DATAXL,
+                         LibXR::RawData(read_buffer_, sizeof(read_buffer_)),
+                         LibXR::I2C::MemAddrLength::BYTE_8) == LibXR::ErrorCode::OK;
   }
 
   /**
@@ -228,7 +243,8 @@ class IST8310
   uint8_t ReadReg(uint8_t reg)
   {
     uint8_t data = 0;
-    i2c_->MemRead(IST8310_I2C_ADDR, reg, data, op_i2c_read_);
+    [[maybe_unused]] const auto ec = i2c_mem_read_(
+        reg, LibXR::RawData(&data, sizeof(data)), LibXR::I2C::MemAddrLength::BYTE_8);
     return data;
   }
 
@@ -243,7 +259,8 @@ class IST8310
    */
   void WriteReg(uint8_t reg, uint8_t val)
   {
-    i2c_->MemWrite(IST8310_I2C_ADDR, reg, val, op_i2c_write_);
+    [[maybe_unused]] const auto ec = i2c_mem_write_(
+        reg, LibXR::ConstRawData(&val, sizeof(val)), LibXR::I2C::MemAddrLength::BYTE_8);
   }
 
   /**
@@ -306,16 +323,18 @@ class IST8310
   }
 
  private:
+  static constexpr uint32_t kI2cTimeoutMs = 20U;
+
   LibXR::Quaternion<float> rotation_;
   Eigen::Matrix<float, 3, 1> mag_data_ = Eigen::Matrix<float, 3, 1>::Zero();
   LibXR::Topic topic_mag_;
 
   LibXR::GPIO *int_drdy_, *reset_;
-  LibXR::I2C* i2c_;
+  LibXR::I2CDevice i2c_dev_;
+  LibXR::SyncTimed<&LibXR::I2CDevice::MemRead> i2c_mem_read_;
+  LibXR::SyncTimed<&LibXR::I2CDevice::MemWrite> i2c_mem_write_;
 
-  LibXR::Semaphore sem_i2c_, new_data_;
-  LibXR::ReadOperation op_i2c_read_;
-  LibXR::WriteOperation op_i2c_write_;
+  LibXR::Semaphore new_data_;
 
   uint8_t read_buffer_[IST8310_MAG_RX_LEN] = {};
 
